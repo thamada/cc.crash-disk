@@ -1,0 +1,4 @@
+# ビルド生成物
+/crash-disk
+*.o
+.build-params
