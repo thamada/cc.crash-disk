@@ -127,6 +127,7 @@ int main(void)
     struct meminfo mi_start;
     struct meminfo mi_now;
     struct meminfo mi_end;
+    struct blkqueue queue;
     uint64_t need_free;
     uint64_t disk_free = 0;
     uint64_t t_start_ms;
@@ -135,8 +136,14 @@ int main(void)
     int i;
     int rc = 0;
     int elapsed_sec = 0;
+    int tty = isatty(STDOUT_FILENO);
+    int display_started = 0;
 
     if (atexit(cleanup_tmp) != 0) {
+        fprintf(stderr, "atexit の登録に失敗しました\n");
+        return 1;
+    }
+    if (atexit(display_end) != 0) {
         fprintf(stderr, "atexit の登録に失敗しました\n");
         return 1;
     }
@@ -144,8 +151,6 @@ int main(void)
         perror("sigaction");
         return 1;
     }
-
-    display_header();
 
     if (disk_free_bytes("/tmp", &disk_free) != 0) {
         perror("statvfs");
@@ -166,8 +171,9 @@ int main(void)
         cleanup_tmp();
         return 1;
     }
-    printf("一時ファイル: %s\n", g_tmp_path);
-    fflush(stdout);
+    if (blkqueue_open(&queue, "/tmp") != 0) {
+        memset(&queue, 0, sizeof(queue));
+    }
 
     stats = calloc((size_t)THREADS, sizeof(*stats));
     workers = calloc((size_t)THREADS, sizeof(*workers));
@@ -210,7 +216,11 @@ int main(void)
     }
     mi_now = mi_start;
     memset(&prev, 0, sizeof(prev));
+    memset(&cur, 0, sizeof(cur));
     prev.lat_min_ns = 0;
+
+    display_begin(tty, g_tmp_path, &queue);
+    display_started = 1;
 
     t_start_ms = monotonic_ms();
     t_last_ms = t_start_ms;
@@ -221,10 +231,22 @@ int main(void)
         double interval;
         int phase;
         int reason = STOP_NONE;
+        int stats_updated = 0;
 
         slp.tv_sec = 0;
-        slp.tv_nsec = 200000000L;
-        nanosleep(&slp, NULL);
+        slp.tv_nsec = 2000000L;
+        if (queue.available) {
+            blkqueue_begin_window(&queue);
+        }
+        for (i = 0; i < 100; i++) {
+            nanosleep(&slp, NULL);
+            if (g_signal_stop) {
+                break;
+            }
+            if (queue.available) {
+                blkqueue_sample(&queue);
+            }
+        }
 
         if (g_signal_stop) {
             reason = STOP_SIGNAL;
@@ -250,20 +272,43 @@ int main(void)
         pthread_mutex_unlock(&sh.mu);
 
         if (now_ms - t_last_ms >= 1000ULL || reason != STOP_NONE) {
+            uint64_t prev_dirty = mi_now.nr_dirty;
+            uint64_t prev_wb = mi_now.nr_writeback;
+
             stats_snapshot(stats, THREADS, &cur);
             if (meminfo_read(&mi_now) != 0) {
                 memset(&mi_now, 0, sizeof(mi_now));
             }
+            mi_now.prev_nr_dirty = prev_dirty;
+            mi_now.prev_nr_writeback = prev_wb;
             interval = (double)(now_ms - t_last_ms) / 1000.0;
-            display_tick(elapsed_sec, DURATION, phase, &prev, &cur, interval, &mi_now, disk_free);
-            prev = cur;
+            stats_updated = 1;
             t_last_ms = now_ms;
+        } else {
+            interval = (double)(now_ms - t_last_ms) / 1000.0;
+        }
+
+        display_frame(elapsed_sec, DURATION, phase, &prev, &cur, interval, &mi_now, disk_free,
+                      &queue, stats_updated);
+        if (stats_updated) {
+            mi_now.prev_nr_dirty = mi_now.nr_dirty;
+            mi_now.prev_nr_writeback = mi_now.nr_writeback;
+            prev = cur;
+        }
+
+        if (queue.available) {
+            blkqueue_end_window(&queue);
         }
 
         if (reason != STOP_NONE) {
             shared_request_stop(&sh, reason);
             break;
         }
+    }
+
+    if (display_started) {
+        display_end();
+        display_started = 0;
     }
 
     for (i = 0; i < started; i++) {
@@ -275,12 +320,17 @@ int main(void)
         mi_end = mi_now;
     }
     elapsed_sec = (int)((monotonic_ms() - t_start_ms) / 1000ULL);
-    display_summary(elapsed_sec, sh.stop_reason ? sh.stop_reason : STOP_SIGNAL, &cur, &mi_start, &mi_end);
+    display_summary(elapsed_sec, sh.stop_reason ? sh.stop_reason : STOP_SIGNAL, &cur, &mi_start, &mi_end,
+                    &queue);
 
     pthread_mutex_destroy(&sh.mu);
     pthread_cond_destroy(&sh.cv);
 
 out:
+    if (display_started) {
+        display_end();
+        display_started = 0;
+    }
     cleanup_tmp();
     free(stats);
     free(workers);

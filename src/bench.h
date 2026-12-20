@@ -87,6 +87,26 @@ struct meminfo {
     uint64_t dirty_kb;
     uint64_t writeback_kb;
     uint64_t mem_available_kb;
+    uint64_t nr_dirty;
+    uint64_t nr_writeback;
+    uint64_t nr_dirty_threshold;
+    uint64_t prev_nr_dirty;
+    uint64_t prev_nr_writeback;
+};
+
+#define QUEUE_BAR_WIDTH 20
+#define BLKDEV_NAME_MAX 64
+
+struct blkqueue {
+    int available;
+    char disk_name[BLKDEV_NAME_MAX];
+    unsigned inflight;
+    unsigned nr_requests;
+    unsigned prev_inflight;
+    unsigned window_peak;
+    unsigned min_inflight;
+    unsigned max_inflight;
+    int samples;
 };
 
 struct shared {
@@ -124,12 +144,26 @@ uint64_t hist_percentile_ns(const struct hist *h, uint64_t total, double p);
 int meminfo_read(struct meminfo *out);
 int disk_free_bytes(const char *path, uint64_t *out);
 
+int blkqueue_open(struct blkqueue *q, const char *path);
+int blkqueue_sample(struct blkqueue *q);
+void blkqueue_begin_window(struct blkqueue *q);
+void blkqueue_end_window(struct blkqueue *q);
+void blkqueue_format_bar(const struct blkqueue *q, char *buf, size_t bufsz);
+
 void display_header(void);
+void display_begin(int tty, const char *tmp_path, const struct blkqueue *q);
+void display_end(void);
+void display_queue_bar(const struct blkqueue *q, int tty);
+void display_writeback_bars(const struct meminfo *mi, int tty);
+void display_frame(int elapsed_sec, int duration_sec, int phase, const struct snapshot *prev,
+                   const struct snapshot *cur, double interval_sec, const struct meminfo *mi,
+                   uint64_t disk_free, const struct blkqueue *q, int stats_updated);
 void display_tick(int elapsed_sec, int duration_sec, int phase, const struct snapshot *prev,
                   const struct snapshot *cur, double interval_sec, const struct meminfo *mi,
-                  uint64_t disk_free);
+                  uint64_t disk_free, const struct blkqueue *q);
 void display_summary(int elapsed_sec, int reason, const struct snapshot *total,
-                     const struct meminfo *mi_start, const struct meminfo *mi_end);
+                     const struct meminfo *mi_start, const struct meminfo *mi_end,
+                     const struct blkqueue *q);
 
 void *io_worker(void *arg);
 void shared_request_stop(struct shared *sh, int reason);

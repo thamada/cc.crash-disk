@@ -2,7 +2,7 @@
 # 例: make run DURATION=10 THREADS=4 FILE_SIZE_MB=16
 DURATION     ?= 0
 FILE_SIZE_MB ?= 32
-THREADS      ?= 128
+THREADS      ?= 256
 BLOCK_SIZE   ?= 4096
 
 CC      := gcc
@@ -16,7 +16,7 @@ CPPFLAGS := -Isrc \
 	-DBLOCK_SIZE=$(BLOCK_SIZE)
 
 TARGET := crash-disk
-SRCS   := src/main.c src/io_worker.c src/stats.c src/meminfo.c src/display.c
+SRCS   := src/main.c src/io_worker.c src/stats.c src/meminfo.c src/display.c src/blkqueue.c
 OBJS   := $(SRCS:.c=.o)
 PARAM_STAMP := .build-params
 

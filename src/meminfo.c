@@ -46,7 +46,29 @@ int meminfo_read(struct meminfo *out)
         }
     }
     fclose(fp);
-    return got >= 3 ? 0 : -1;
+    if (got < 3) {
+        return -1;
+    }
+
+    fp = fopen("/proc/vmstat", "r");
+    if (fp == NULL) {
+        return -1;
+    }
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        unsigned long long v;
+        if (sscanf(line, "nr_dirty_threshold %llu", &v) == 1) {
+            out->nr_dirty_threshold = (uint64_t)v;
+        } else if (sscanf(line, "nr_writeback %llu", &v) == 1) {
+            out->nr_writeback = (uint64_t)v;
+        } else if (sscanf(line, "nr_dirty %llu", &v) == 1) {
+            out->nr_dirty = (uint64_t)v;
+        }
+    }
+    fclose(fp);
+    if (out->nr_dirty_threshold == 0) {
+        out->nr_dirty_threshold = 1;
+    }
+    return 0;
 }
 
 int disk_free_bytes(const char *path, uint64_t *out)
