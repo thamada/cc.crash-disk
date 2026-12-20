@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -31,9 +32,21 @@
 #error "file is too small for the requested thread count"
 #endif
 
+enum key_code {
+    KEY_NONE = 0,
+    KEY_UP = 1,
+    KEY_DOWN = 2,
+    KEY_LEFT = 3,
+    KEY_RIGHT = 4
+};
+
 static char g_tmp_path[] = "/tmp/cc-crash-disk-XXXXXX";
 static int g_tmp_fd = -1;
 static int g_tmp_created = 0;
+static int g_tty_raw = 0;
+static int g_stdin_flags = -1;
+static struct termios g_termios_saved;
+static int g_esc_state = 0;
 
 static void cleanup_tmp(void)
 {
@@ -44,6 +57,134 @@ static void cleanup_tmp(void)
     if (g_tmp_created) {
         unlink(g_tmp_path);
         g_tmp_created = 0;
+    }
+}
+
+static void tty_restore(void)
+{
+    if (!g_tty_raw) {
+        return;
+    }
+    tcsetattr(STDIN_FILENO, TCSANOW, &g_termios_saved);
+    if (g_stdin_flags >= 0) {
+        fcntl(STDIN_FILENO, F_SETFL, g_stdin_flags);
+        g_stdin_flags = -1;
+    }
+    g_tty_raw = 0;
+}
+
+static int tty_raw_begin(void)
+{
+    struct termios raw;
+    int flags;
+
+    if (!isatty(STDIN_FILENO)) {
+        return 0;
+    }
+    if (tcgetattr(STDIN_FILENO, &g_termios_saved) != 0) {
+        return -1;
+    }
+    raw = g_termios_saved;
+    raw.c_lflag &= (tcflag_t)~(ICANON | ECHO);
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) != 0) {
+        return -1;
+    }
+    flags = fcntl(STDIN_FILENO, F_GETFL, 0);
+    if (flags < 0) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &g_termios_saved);
+        return -1;
+    }
+    g_stdin_flags = flags;
+    if (fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) != 0) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &g_termios_saved);
+        g_stdin_flags = -1;
+        return -1;
+    }
+    g_tty_raw = 1;
+    g_esc_state = 0;
+    return 0;
+}
+
+static int map_arrow(unsigned char c)
+{
+    switch (c) {
+    case 'A':
+        return KEY_UP;
+    case 'B':
+        return KEY_DOWN;
+    case 'C':
+        return KEY_RIGHT;
+    case 'D':
+        return KEY_LEFT;
+    default:
+        return KEY_NONE;
+    }
+}
+
+static int poll_key(void)
+{
+    unsigned char c;
+    ssize_t n;
+
+    if (!g_tty_raw) {
+        return KEY_NONE;
+    }
+
+    for (;;) {
+        n = read(STDIN_FILENO, &c, 1);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return KEY_NONE;
+        }
+        if (n == 0) {
+            return KEY_NONE;
+        }
+
+        if (g_esc_state == 0) {
+            if (c == 0x1b) {
+                g_esc_state = 1;
+                continue;
+            }
+            continue;
+        }
+        if (g_esc_state == 1) {
+            if (c == '[' || c == 'O') {
+                g_esc_state = 2;
+                continue;
+            }
+            g_esc_state = (c == 0x1b) ? 1 : 0;
+            continue;
+        }
+        g_esc_state = 0;
+        {
+            int key = map_arrow(c);
+            if (key != KEY_NONE) {
+                return key;
+            }
+        }
+    }
+}
+
+static void apply_key(struct shared *sh, int *selected, int key)
+{
+    if (key == KEY_UP) {
+        *selected = (*selected + KNOB_COUNT - 1) % KNOB_COUNT;
+        return;
+    }
+    if (key == KEY_DOWN) {
+        *selected = (*selected + 1) % KNOB_COUNT;
+        return;
+    }
+    if (key == KEY_LEFT) {
+        shared_adjust_knob(sh, *selected, -1);
+        return;
+    }
+    if (key == KEY_RIGHT) {
+        shared_adjust_knob(sh, *selected, 1);
     }
 }
 
@@ -99,23 +240,6 @@ static int create_temp_file(uint64_t size)
     return 0;
 }
 
-static void assign_ranges(struct worker *workers, int nthreads, uint64_t file_size, size_t block)
-{
-    uint64_t total_blocks = file_size / (uint64_t)block;
-    uint64_t base = total_blocks / (uint64_t)nthreads;
-    uint64_t rem = total_blocks % (uint64_t)nthreads;
-    uint64_t cursor = 0;
-    int i;
-
-    for (i = 0; i < nthreads; i++) {
-        uint64_t n = base + (i < (int)rem ? 1 : 0);
-        workers[i].id = i;
-        workers[i].start = (off_t)(cursor * (uint64_t)block);
-        cursor += n;
-        workers[i].end = (off_t)(cursor * (uint64_t)block);
-    }
-}
-
 int main(void)
 {
     struct worker_stats *stats = NULL;
@@ -128,6 +252,7 @@ int main(void)
     struct meminfo mi_now;
     struct meminfo mi_end;
     struct blkqueue queue;
+    struct live_knobs knobs;
     uint64_t need_free;
     uint64_t disk_free = 0;
     uint64_t t_start_ms;
@@ -138,12 +263,18 @@ int main(void)
     int elapsed_sec = 0;
     int tty = isatty(STDOUT_FILENO);
     int display_started = 0;
+    int selected = KNOB_THR;
+    int keys_enabled = 0;
 
     if (atexit(cleanup_tmp) != 0) {
         fprintf(stderr, "atexit の登録に失敗しました\n");
         return 1;
     }
     if (atexit(display_end) != 0) {
+        fprintf(stderr, "atexit の登録に失敗しました\n");
+        return 1;
+    }
+    if (atexit(tty_restore) != 0) {
         fprintf(stderr, "atexit の登録に失敗しました\n");
         return 1;
     }
@@ -190,14 +321,19 @@ int main(void)
     memset(&sh, 0, sizeof(sh));
     sh.fd = g_tmp_fd;
     sh.nthreads = THREADS;
+    sh.max_threads = THREADS;
+    sh.active_threads = THREADS;
+    atomic_store(&sh.gap_us, 0);
+    sh.phase_lock = PHASE_LOCK_OFF;
     sh.block_size = BLOCK_SIZE;
     sh.file_size = FILE_SIZE_BYTES;
     sh.stats = stats;
+    sh.workers = workers;
     sh.phase = PHASE_WRITE;
     pthread_mutex_init(&sh.mu, NULL);
     pthread_cond_init(&sh.cv, NULL);
 
-    assign_ranges(workers, THREADS, FILE_SIZE_BYTES, BLOCK_SIZE);
+    shared_assign_ranges(&sh);
     for (i = 0; i < THREADS; i++) {
         workers[i].shared = &sh;
         if (pthread_create(&tids[i], NULL, io_worker, &workers[i]) != 0) {
@@ -218,9 +354,13 @@ int main(void)
     memset(&prev, 0, sizeof(prev));
     memset(&cur, 0, sizeof(cur));
     prev.lat_min_ns = 0;
+    shared_snapshot_knobs(&sh, &knobs, selected);
 
     display_begin(tty, g_tmp_path, &queue);
     display_started = 1;
+    if (tty && tty_raw_begin() == 0) {
+        keys_enabled = 1;
+    }
 
     t_start_ms = monotonic_ms();
     t_last_ms = t_start_ms;
@@ -239,9 +379,16 @@ int main(void)
             blkqueue_begin_window(&queue);
         }
         for (i = 0; i < 100; i++) {
+            int key;
+
             nanosleep(&slp, NULL);
             if (g_signal_stop) {
                 break;
+            }
+            if (keys_enabled) {
+                while ((key = poll_key()) != KEY_NONE) {
+                    apply_key(&sh, &selected, key);
+                }
             }
             if (queue.available) {
                 blkqueue_sample(&queue);
@@ -288,8 +435,9 @@ int main(void)
             interval = (double)(now_ms - t_last_ms) / 1000.0;
         }
 
+        shared_snapshot_knobs(&sh, &knobs, selected);
         display_frame(elapsed_sec, DURATION, phase, &prev, &cur, interval, &mi_now, disk_free,
-                      &queue, stats_updated);
+                      &queue, stats_updated, &knobs);
         if (stats_updated) {
             mi_now.prev_nr_dirty = mi_now.nr_dirty;
             mi_now.prev_nr_writeback = mi_now.nr_writeback;
@@ -306,6 +454,7 @@ int main(void)
         }
     }
 
+    tty_restore();
     if (display_started) {
         display_end();
         display_started = 0;
@@ -327,6 +476,7 @@ int main(void)
     pthread_cond_destroy(&sh.cv);
 
 out:
+    tty_restore();
     if (display_started) {
         display_end();
         display_started = 0;

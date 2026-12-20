@@ -14,7 +14,7 @@
 #endif
 
 #ifndef FILE_SIZE_MB
-#define FILE_SIZE_MB 32
+#define FILE_SIZE_MB 512
 #endif
 
 #ifndef THREADS
@@ -28,7 +28,7 @@
 #define FILE_SIZE_BYTES ((FILE_SIZE_MB) * 1024ULL * 1024ULL)
 
 #define FILE_SIZE_MB_MIN 1
-#define FILE_SIZE_MB_MAX 256
+#define FILE_SIZE_MB_MAX 4096
 #define THREADS_MIN 1
 #define THREADS_MAX 256
 #define BLOCK_SIZE_MIN 512
@@ -53,6 +53,16 @@ enum stop_reason {
     STOP_DISK = 3,
     STOP_IO = 4
 };
+
+enum knob_id {
+    KNOB_THR = 0,
+    KNOB_GAP = 1,
+    KNOB_LOCK = 2,
+    KNOB_COUNT = 3
+};
+
+#define PHASE_LOCK_OFF (-1)
+#define GAP_LEVEL_COUNT 11
 
 struct hist {
     uint64_t bins[HIST_BINS];
@@ -109,12 +119,26 @@ struct blkqueue {
     int samples;
 };
 
+struct live_knobs {
+    int selected;
+    int active_threads;
+    unsigned gap_us;
+    int phase_lock;
+};
+
+struct worker;
+
 struct shared {
     int fd;
     int nthreads;
+    int max_threads;
+    int active_threads;
+    _Atomic unsigned gap_us;
+    int phase_lock;
     size_t block_size;
     uint64_t file_size;
     struct worker_stats *stats;
+    struct worker *workers;
     pthread_mutex_t mu;
     pthread_cond_t cv;
     int generation;
@@ -157,15 +181,22 @@ void display_queue_bar(const struct blkqueue *q, int tty);
 void display_writeback_bars(const struct meminfo *mi, int tty);
 void display_frame(int elapsed_sec, int duration_sec, int phase, const struct snapshot *prev,
                    const struct snapshot *cur, double interval_sec, const struct meminfo *mi,
-                   uint64_t disk_free, const struct blkqueue *q, int stats_updated);
+                   uint64_t disk_free, const struct blkqueue *q, int stats_updated,
+                   const struct live_knobs *knobs);
 void display_tick(int elapsed_sec, int duration_sec, int phase, const struct snapshot *prev,
                   const struct snapshot *cur, double interval_sec, const struct meminfo *mi,
-                  uint64_t disk_free, const struct blkqueue *q);
+                  uint64_t disk_free, const struct blkqueue *q, const struct live_knobs *knobs);
 void display_summary(int elapsed_sec, int reason, const struct snapshot *total,
                      const struct meminfo *mi_start, const struct meminfo *mi_end,
                      const struct blkqueue *q);
 
 void *io_worker(void *arg);
 void shared_request_stop(struct shared *sh, int reason);
+void shared_assign_ranges(struct shared *sh);
+void shared_snapshot_knobs(struct shared *sh, struct live_knobs *out, int selected);
+void shared_adjust_knob(struct shared *sh, int selected, int dir);
+const char *phase_lock_name(int phase_lock);
+unsigned gap_level_us(int index);
+int gap_level_index(unsigned gap_us);
 
 #endif

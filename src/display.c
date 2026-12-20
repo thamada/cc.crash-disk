@@ -339,7 +339,8 @@ void display_writeback_bars(const struct meminfo *mi, int tty)
 static void render_hud(int elapsed_sec, int duration_sec, int phase,
                        const struct snapshot *prev, const struct snapshot *cur,
                        double interval_sec, const struct meminfo *mi,
-                       uint64_t disk_free, const struct blkqueue *q)
+                       uint64_t disk_free, const struct blkqueue *q,
+                       const struct live_knobs *knobs)
 {
     uint64_t d_ops = cur->ops - prev->ops;
     uint64_t d_bytes = cur->bytes - prev->bytes;
@@ -421,6 +422,34 @@ static void render_hud(int elapsed_sec, int duration_sec, int phase,
     hud_printf(C_LABEL, "  BLK ");
     hud_printf(C_VALUE, "%d B", BLOCK_SIZE);
     hud_end_line();
+
+    if (knobs != NULL) {
+        int sel = knobs->selected;
+        const char *lock_name = phase_lock_name(knobs->phase_lock);
+
+        hud_begin_line();
+        hud_puts(sel == KNOB_THR ? C_YELLOW : C_DIM, sel == KNOB_THR ? "  >" : "   ");
+        hud_printf(sel == KNOB_THR ? C_YELLOW : C_VALUE, "THR   %-3d", knobs->active_threads);
+        hud_printf(C_DIM, "                                      ^v SEL  <> ADJ");
+        hud_end_line();
+
+        hud_begin_line();
+        hud_puts(sel == KNOB_GAP ? C_YELLOW : C_DIM, sel == KNOB_GAP ? "  >" : "   ");
+        hud_printf(sel == KNOB_GAP ? C_YELLOW : C_VALUE, "GAP   %5uus", knobs->gap_us);
+        hud_end_line();
+
+        hud_begin_line();
+        hud_puts(sel == KNOB_LOCK ? C_YELLOW : C_DIM, sel == KNOB_LOCK ? "  >" : "   ");
+        hud_printf(sel == KNOB_LOCK ? C_YELLOW : C_VALUE, "LOCK  %-9s", lock_name);
+        hud_end_line();
+    } else {
+        hud_begin_line();
+        hud_end_line();
+        hud_begin_line();
+        hud_end_line();
+        hud_begin_line();
+        hud_end_line();
+    }
 
     hud_rule("+", "+");
 
@@ -520,7 +549,8 @@ static void render_hud(int elapsed_sec, int duration_sec, int phase,
 
 void display_frame(int elapsed_sec, int duration_sec, int phase, const struct snapshot *prev,
                    const struct snapshot *cur, double interval_sec, const struct meminfo *mi,
-                   uint64_t disk_free, const struct blkqueue *q, int stats_updated)
+                   uint64_t disk_free, const struct blkqueue *q, int stats_updated,
+                   const struct live_knobs *knobs)
 {
     uint64_t d_ops;
     uint64_t d_bytes;
@@ -540,10 +570,11 @@ void display_frame(int elapsed_sec, int duration_sec, int phase, const struct sn
     uint64_t wb_cap;
 
     if (g_tty && g_live) {
-        render_hud(elapsed_sec, duration_sec, phase, prev, cur, interval_sec, mi, disk_free, q);
+        render_hud(elapsed_sec, duration_sec, phase, prev, cur, interval_sec, mi, disk_free, q, knobs);
         return;
     }
 
+    (void)knobs;
     if (!stats_updated) {
         return;
     }
@@ -607,9 +638,9 @@ void display_frame(int elapsed_sec, int duration_sec, int phase, const struct sn
 
 void display_tick(int elapsed_sec, int duration_sec, int phase, const struct snapshot *prev,
                   const struct snapshot *cur, double interval_sec, const struct meminfo *mi,
-                  uint64_t disk_free, const struct blkqueue *q)
+                  uint64_t disk_free, const struct blkqueue *q, const struct live_knobs *knobs)
 {
-    display_frame(elapsed_sec, duration_sec, phase, prev, cur, interval_sec, mi, disk_free, q, 1);
+    display_frame(elapsed_sec, duration_sec, phase, prev, cur, interval_sec, mi, disk_free, q, 1, knobs);
 }
 
 void display_summary(int elapsed_sec, int reason, const struct snapshot *total,
